@@ -320,7 +320,7 @@ kbd{display:inline-grid;place-items:center;min-width:26px;height:26px;padding:0 
 .reticle{position:absolute;left:50%;top:50%;width:6px;height:6px;margin:-3px 0 0 -3px;border-radius:50%;background:#fff;box-shadow:0 0 0 1.5px rgba(0,0,0,.35);pointer-events:none;transition:all .18s ease;z-index:5}
 .reticle.on{width:30px;height:30px;margin:-15px 0 0 -15px;background:transparent;border:2px solid #FFE3A6;box-shadow:0 0 14px rgba(255,190,110,.8)}
 .target{position:absolute;left:50%;top:calc(50% + 28px);transform:translateX(-50%);display:grid;justify-items:center;gap:6px;pointer-events:none;z-index:5;text-align:center}
-.target .t-name{padding:6px 12px;border-radius:9px;background:var(--paper);color:var(--ink);font:italic 500 24px/1 var(--f-hand);box-shadow:3px 4px 0 rgba(10,14,40,.35)}
+.target .t-name{padding:6px 11px;border-radius:9px;background:var(--paper);color:var(--ink);font:italic 500 14px/1.1 var(--f-hand);box-shadow:3px 4px 0 rgba(10,14,40,.35)}
 .target .t-hint{font:italic 500 13px/1 var(--f-hand);color:#fff;text-shadow:0 1px 3px rgba(0,0,0,.8);letter-spacing:.04em}
 .target .t-hint kbd{min-width:22px;height:22px;font-size:11px;font-family:var(--f-mono);font-style:normal}
 .hint{position:absolute;left:50%;bottom:calc(18px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:6;max-width:calc(100% - 32px);padding:10px 14px;border-radius:12px;background:color-mix(in srgb,var(--surface) 82%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:var(--fg);font:500 13px/1.6 var(--f-body);text-align:center;transition:opacity .6s}
@@ -583,6 +583,7 @@ function show(name, mode) {
   if (view === 'room' && name !== 'room') leaveRoom();
   Object.entries(views).forEach(([k, el]) => { el.hidden = k !== name; });
   view = name;
+  if (typeof rotateSync === 'function') rotateSync();   // (the turn-your-phone prompt is for the 3D scene only: rotate.js)
   if (name !== 'room') { setRoute(''); musicSync(); }
   if (name === 'room') return enterScene(mode);
 }
@@ -1494,7 +1495,7 @@ function renderOverlay(scn, cam) {
   const S = OVERLAY.solid, solid = !!(S && S.children.some(o => o.visible && !o.isLight)), lines = !!(OVERLAY.scene && OVERLAY.scene.children.length > 0);
   if (!solid && !lines) return;
   const u = OVERLAY.uniforms; u.tDepth.value = PIPE.scene.depthTexture; u.near.value = cam.near; u.far.value = cam.far;
-  u.uView.value.set(renderer.domElement.width, renderer.domElement.height); u.uTime.value = performance.now() / 1000;
+  u.uView.value.set(renderer.domElement.width, renderer.domElement.height); u.uTime.value = gameNow();
   renderer.setRenderTarget(null); const ac = renderer.autoClear; renderer.autoClear = false;
   if (solid) renderer.render(S, cam);
   if (lines) renderer.render(OVERLAY.scene, cam);
@@ -1675,12 +1676,12 @@ $('#sound').addEventListener('click', () => { muted = !muted; store.set('vi-room
 function audio() {
   if (muted) return null;
   if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; } }
-  if (actx.state === 'suspended') actx.resume();
+  if (gameHushed()) { if (actx.state === 'running') actx.suspend(); GAME_CLOCK.audio = true; } else if (actx.state === 'suspended') actx.resume();
   if (!noise) { noise = actx.createBuffer(1, actx.sampleRate * .3, actx.sampleRate); const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
   return actx;
 }
 function env(a, node, t, peak, len) { const g = a.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + .008); g.gain.exponentialRampToValueAtTime(.0001, t + len); node.connect(g); return g; }
-function out(a, node, pan = 0) { if (a.createStereoPanner) { const p = a.createStereoPanner(); p.pan.value = pan; node.connect(p); p.connect(a.destination); } else node.connect(a.destination); }
+function out(a, node, pan = 0) { if (a.createStereoPanner) { const p = a.createStereoPanner(); p.pan.value = pan; node.connect(p); p.connect(gameFx(a)); } else node.connect(gameFx(a)); }
 function footstep(side) {
   const a = audio(); if (!a) return; const t = a.currentTime;
   const o = a.createOscillator(); o.frequency.setValueAtTime(95 + Math.random() * 25, t); o.frequency.exponentialRampToValueAtTime(48, t + .1);
@@ -1742,6 +1743,72 @@ function loadAudio(key, ctx, keep = true) {
 }
 </script>
 <script>
+/* ---------- the game clock (2026-12-07, the turn-your-phone prompt) ----------
+   gameNow() is performance.now() / 1000 minus the time spent paused, so it equals it until the first pause.
+   Pause reasons: 'portrait' (the rotate prompt), 'hidden' (the tab is hidden). While any holds, the clock stands still,
+   frame() draws one still frame (dt 0) and then holds instead of asking for the next, the scene's sound effects fade out (gameFx),
+   and held keys, the joystick, the hill's walk pads and a drag are released. The last resume restarts a held loop with dt 0.
+   Scene timers (gameTimeout) count game time, so they stand still too.
+   The music: the prompt alone keeps it playing (Vi 2026-12-14: "can the sounds still go on but the graphics is locked?"); a hidden
+   tab suspends the whole sound context (if it was running), the music too, until the tab is back. */
+const GAME_CLOCK = { total: 0, at: 0, reasons: new Set(), held: false, audio: false, timers: new Map(), seq: 0, resuming: false, flash: [], fx: null };
+const gamePaused = () => GAME_CLOCK.reasons.size > 0;
+const gameNow = () => (gamePaused() ? GAME_CLOCK.at : performance.now() / 1000) - GAME_CLOCK.total;
+const gameHushed = () => GAME_CLOCK.reasons.has('hidden');   // the whole sound is off (a hidden tab); the prompt keeps the music
+// every scene sound effect reaches the speakers through this one gain (the music does not): 0 while paused, 1 otherwise
+function gameFx(a) {
+  const C = GAME_CLOCK;
+  if (!C.fx) { C.fx = a.createGain(); C.fx.gain.value = gamePaused() ? 0 : 1; C.fx.connect(a.destination); }
+  return C.fx;
+}
+// the sound follows the reasons: suspended while hidden (resumed once it isn't, if it was running), the effects faded while paused
+function gameSound() {
+  const C = GAME_CLOCK; if (!actx) return;
+  if (gameHushed()) { if (actx.state === 'running' || C.resuming) { C.audio = true; actx.suspend(); } }   // (a resume still settling counts as running)
+  else if (C.audio) { C.audio = false; C.resuming = true; try { actx.resume().then(() => C.resuming = false, () => C.resuming = false); } catch (e) { C.resuming = false; } }
+  if (C.fx) { const t = actx.currentTime, g = C.fx.gain, v = gamePaused() ? 0 : 1; g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(v, t + .12); }
+}
+function gameRelease() {   // (the page may be hidden while its scripts are still loading: use only what is declared yet)
+  if (typeof keys !== 'undefined') for (const k in keys) keys[k] = false;
+  if (typeof joy !== 'undefined') { joy.x = joy.y = 0; joy.id = null; }
+  if (typeof knob !== 'undefined') knob.style.transform = '';   // (as v5's own pointerup on the joystick does)
+  if (typeof walkpad !== 'undefined') { walkpad.fwd = walkpad.back = false; document.querySelectorAll('.walk .on').forEach(e => e.classList.remove('on')); }
+  if (typeof drag !== 'undefined') drag = null;
+  if (typeof glCanvas !== 'undefined') glCanvas.classList.remove('dragging');
+}
+// (the door's flash is a Web Animation on wall time: it stands still too)
+const gameFlash = (on) => { const el = document.getElementById('flash'), C = GAME_CLOCK;
+  if (on) { C.flash = el ? el.getAnimations().filter(a => a.playState === 'running') : []; C.flash.forEach(a => a.pause()); }
+  else {   // (play only the ones still paused: not one that leaveRoom cancelled meanwhile)
+    C.flash.forEach(a => { try { if (a.playState === 'paused') a.play(); } catch (e) {} }); C.flash = []; } };
+function gamePause(why) {
+  const C = GAME_CLOCK; if (C.reasons.has(why)) return;
+  if (!C.reasons.size) { C.at = performance.now() / 1000; gameRelease(); gameFlash(true); }
+  C.reasons.add(why); gameSound();
+}
+function gameResume(why) {
+  const C = GAME_CLOCK; if (!C.reasons.delete(why)) return;
+  gameSound(); if (C.reasons.size) return;
+  C.total += performance.now() / 1000 - C.at;
+  gameFlash(false);
+  for (const [id, T] of C.timers) gameArm(id, T);
+  lastT = 0;   // (the first frame after the last resume has dt 0, whether or not a paused frame was drawn)
+  if (C.held) { C.held = false; cancelAnimationFrame(raf); raf = requestAnimationFrame(frame); }
+}
+function gameArm(id, T) {
+  clearTimeout(T.h); GAME_CLOCK.timers.set(id, T);
+  if (gamePaused()) return;   // (re-armed by the last gameResume)
+  T.h = setTimeout(() => {
+    if (gamePaused()) return;
+    if (T.due - gameNow() > .001) return gameArm(id, T);
+    GAME_CLOCK.timers.delete(id); T.fn();
+  }, Math.max(0, (T.due - gameNow()) * 1000));
+}
+function gameTimeout(fn, ms) { const id = ++GAME_CLOCK.seq; gameArm(id, { fn, due: gameNow() + ms / 1000, h: 0 }); return id; }
+function gameClearTimeout(id) { const T = GAME_CLOCK.timers.get(id); if (T) { clearTimeout(T.h); GAME_CLOCK.timers.delete(id); } }
+const gameWait = ms => new Promise(r => gameTimeout(r, ms));
+// (a resize clears the canvas: while held, draw one still frame at the new size, then hold again)
+addEventListener('resize', () => { if (GAME_CLOCK.held) { GAME_CLOCK.held = false; cancelAnimationFrame(raf); raf = requestAnimationFrame(frame); } });
 /* =====================================================================
    THE HILL — the walk before the room.
    A trail climbs out of a forest onto a grass field near the edge of a cliff, where a bump of a hill sits.
@@ -4194,7 +4261,7 @@ function placeOnTrail(u) {
 // you're looking now. Dragging or walking cancels it, and it's clamped like a drag, so the view is never locked
 function lookTo(yaw, pitch, dur, delay = 0) {
   const R = HILL.rail;
-  HS.turn = { t0: performance.now() / 1000 + delay, dur, y0: HS.yawOff, y1: clamp(angDiff(HS.baseYaw, yaw), R.yawOff[0], R.yawOff[1]), p0: HS.pitchOff, p1: clamp(pitch - HS.basePitch, R.pitchOff[0], R.pitchOff[1]) };
+  HS.turn = { t0: gameNow() + delay, dur, y0: HS.yawOff, y1: clamp(angDiff(HS.baseYaw, yaw), R.yawOff[0], R.yawOff[1]), p0: HS.pitchOff, p1: clamp(pitch - HS.basePitch, R.pitchOff[0], R.pitchOff[1]) };
 }
 function hillStep(dt, time) {
   const cam = HS.cam;
@@ -4235,7 +4302,7 @@ function hillStep(dt, time) {
   const P = railPose(HS.u);
   if (walking) { HS.turn = null; HS.yawOff *= 1 - Math.min(1, dt * HILL.rail.decay); HS.pitchOff *= 1 - Math.min(1, dt * HILL.rail.decay); }
   if (HS.turn) {
-    const T = HS.turn, kk = clamp((performance.now() / 1000 - T.t0) / T.dur, 0, 1), e = kk * kk * (3 - 2 * kk);
+    const T = HS.turn, kk = clamp((gameNow() - T.t0) / T.dur, 0, 1), e = kk * kk * (3 - 2 * kk);
     HS.yawOff = T.y0 + (T.y1 - T.y0) * e; HS.pitchOff = T.p0 + (T.p1 - T.p0) * e;
     if (kk >= 1) HS.turn = null;
   }
@@ -4360,7 +4427,7 @@ function hillPrompt(dPlant, dDoor) {
   if ((HS.state === 'walk' || HS.state === 'curious') && dPlant < HILL.reach && (facing(HS.plantPos, face) || hovering('plant'))) { HS.prompt = 'plant'; where = HS.plantTop; name = HS.state === 'walk' ? 'This plant looks out of place…' : 'Touch the plant'; }
   // (D2 fix 1: not while the cinematic still holds the view, through its final zoom-out after the door opens)
   else if (HS.state === 'open' && !HS.cine.on && dDoor < 10 && (facing(HS.doorPos, face) || hovering('door'))) { HS.prompt = 'door'; where = HS.doorPos.clone().add(new THREE.Vector3(0, 2.5, 0)); name = 'Step inside'; }
-  useBtn.hidden = !(coarse && where); useBtn.textContent = name === 'Step inside' ? 'Step inside' : '✋ Touch';
+  useBtn.hidden = true;   // (Vi 2026-12-14: no corner button; the label's "Tap it" is enough: a tap on the label or the thing does it, hillClick)
   if (where) {
     const v = where.clone().project(HS.cam);
     if (v.z < 1) {
@@ -4380,7 +4447,7 @@ function hillPrompt(dPlant, dDoor) {
 }
 
 function hillInteract(what) {
-  const now = performance.now() / 1000;
+  const now = gameNow();
   if (HS.state === 'walk' || HS.state === 'curious') {
     if (what === 'door') return;
     if (HS.dPlant > HILL.reach) { toast('Walk a little closer to the plant.'); return; }
@@ -4416,7 +4483,7 @@ function hillInteract(what) {
    The base fov is whatever resize3D last set (HS.fovSet notices if it changed underneath) */
 function leanIn(k, hold) {
   if (reduce || !HS.cam) return;
-  const now = performance.now() / 1000;
+  const now = gameNow();
   HS.lean = { t0: now, k, out: now + hold };
 }
 function hillLean(time) {
@@ -4446,7 +4513,7 @@ function hillUse() {
 function startEnter(to, ctrl, yaw, pitch) {
   hillCineOff();
   HS.state = 'entering'; HS.turn = null;
-  HS.enter = { t0: performance.now() / 1000, p0: HS.cam.position.clone(), c: ctrl, p1: to, yaw0: HS.yaw, dyaw: angDiff(HS.yaw, yaw), pitch0: HS.pitch, pitch1: pitch };
+  HS.enter = { t0: gameNow(), p0: HS.cam.position.clone(), c: ctrl, p1: to, yaw0: HS.yaw, dyaw: angDiff(HS.yaw, yaw), pitch0: HS.pitch, pitch1: pitch };
   targetEl.hidden = true; useBtn.hidden = true;
   musicSync();
 }
@@ -4455,7 +4522,7 @@ function enterFromHill() {
   // round to the front of the door first (2.2 m out), so the move never cuts through the hill's side
   const ctrl = new THREE.Vector3(HS.doorPos.x, (c.y + to.y) / 2, Math.max(HILL.doorZ + .4, Math.min(c.z, HILL.doorZ + 2.2)));
   startEnter(to, ctrl, 0, 0); hillSfx('enter');
-  setTimeout(() => flashInto(enterInside), reduce ? 0 : 1200);
+  gameTimeout(() => flashInto(enterInside), reduce ? 0 : 1200);
 }
 function hillClick(x, y) {
   // a click on the prompt's own label ("This plant looks out of place…", "Step inside") acts on what it names
@@ -4473,7 +4540,7 @@ function hillSfx(kind, i = 0, delay = 0) {
     const n = a.createBufferSource(); n.buffer = noise; n.loop = true; const f = a.createBiquadFilter(); f.type = type; f.Q.value = q;
     f.frequency.setValueAtTime(f0, t); f.frequency.exponentialRampToValueAtTime(f1, t + dur); n.connect(f);
     const g = a.createGain(); g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + dur * .25); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
-    f.connect(g); g.connect(a.destination); n.start(t); n.stop(t + dur + .05);
+    f.connect(g); g.connect(gameFx(a)); n.start(t); n.stop(t + dur + .05);
   };
   if (kind === 'curious') { tone(880, t, .7, 'triangle', .05); tone(1320, t + .12, .8, 'triangle', .035); }
   else if (kind === 'wake') { const o = a.createOscillator(); o.frequency.setValueAtTime(220, t); o.frequency.exponentialRampToValueAtTime(880, t + 1.5); out(a, env(a, o, t, .06, 1.7)); o.start(t); o.stop(t + 1.8); }
@@ -4523,7 +4590,7 @@ function resetHill() {
 function hillAtDoor() {
   resetHill();
   hillOpenNow(); HS.mood = 1; setMood();
-  const now = performance.now() / 1000;
+  const now = gameNow();
   placeOnTrail(HS.uClosed);   // the closed stop: where you stood while the hill opened
   if (!reduce) {
     const p0 = HS.doorPos.clone().add(new THREE.Vector3(0, 1.15, -.6));
@@ -4534,7 +4601,7 @@ function hillAtDoor() {
 // the hill fully open at once (door open, turf down, Scorpius lit, no chimes): leaving the room, and the cinematic's Skip
 function hillOpenNow() {
   hillShineStop();
-  const now = performance.now() / 1000, ago = now - 60;
+  const now = gameNow(), ago = now - 60;
   Object.assign(HS, { state: 'open', t0: ago, liftT0: ago, doorT0: ago, openedAt: now, front: 1e3, pulseK: 0 });
   HS.ribMat.uniforms.uFront.value = HS.front; lineColor();
   HS.stars.forEach(s => { s.lit = true; s.t = ago; paintStar(s, 1); });
@@ -4563,9 +4630,11 @@ async function enterHill(opts = {}) {
   if (opts.door) hillAtDoor(); else resetHill();
   setRoute('room');
   const hint = $('#hint');
-  hint.innerHTML = opts.door ? (coarse ? 'Tap the door to go back in · hold ▼ to walk back down the trail · drag to look' : '<kbd>E</kbd> or click the door to go back in · <kbd>S</kbd> or <kbd>↓</kbd> walk back down the trail · drag to look')
-    : coarse ? 'Hold the arrows to walk the trail · drag to look' : '<kbd>W</kbd> or <kbd>↑</kbd> walk up the trail · <kbd>S</kbd> or <kbd>↓</kbd> back · drag to look';
-  hint.classList.remove('fade'); setTimeout(fadeHint, 12000);
+  if (opts.door) { hint.textContent = ''; hint.classList.add('fade'); }   // (Vi 2026-12-14: out of the room, at the door, no hint; the door's own label says it)
+  else {
+    hint.innerHTML = coarse ? 'Hold the arrows to walk the trail · drag to look' : '<kbd>W</kbd> or <kbd>↑</kbd> walk up the trail · <kbd>S</kbd> or <kbd>↓</kbd> back · drag to look';
+    hint.classList.remove('fade'); setTimeout(fadeHint, 12000);
+  }
   lastT = 0; cancelAnimationFrame(raf); raf = requestAnimationFrame(frame);
   musicSync();   // (in Chrome the click on "Enter" already counts as the gesture; elsewhere the first gesture here starts the music)
 }
@@ -4574,7 +4643,7 @@ async function flashInto(fn) {
   await fl.animate([{ opacity: 0 }, { opacity: 1 }], { duration: reduce ? 1 : 750, easing: 'ease-in', fill: 'forwards' }).finished;
   if (view !== 'room') return fl.getAnimations().forEach(x => x.cancel());
   await fn();
-  await wait(300);
+  await gameWait(reduce ? 0 : 300);
   await fl.animate([{ opacity: 1 }, { opacity: 0 }], { duration: reduce ? 1 : 1400, easing: 'ease-out', fill: 'forwards' }).finished;
   fl.getAnimations().forEach(x => x.cancel());
 }
@@ -4683,10 +4752,7 @@ function musicSync() {
 }
 ['pointerdown', 'keydown'].forEach(ev => addEventListener(ev, () => { if (view === 'room') musicStart(); }, true));
 $('#sound').addEventListener('click', () => { if (!muted) musicStart(); else musicSync(); });   // after the page's own toggle (registered earlier)
-document.addEventListener('visibilitychange', () => {
-  if (!actx) return;
-  if (document.hidden) { if (actx.state === 'running') actx.suspend(); } else if (actx.state === 'suspended') actx.resume();
-});
+document.addEventListener('visibilitychange', () => document.hidden ? gamePause('hidden') : gameResume('hidden'));
 
 /* ---------- the hill's sampled sound effects (r13: site/assets/src/sounds/final → AUDIO.step_*, bird_*, rumble; the bed is MUSIC.bed) ----------
    Decoded together once the sound is armed and the hill is the scene (about 3.2 MB of PCM for the one-shots, 12.4 MB with the bed), and dropped 2 s after you leave it, like the
@@ -4696,7 +4762,7 @@ const sfxKeys = () => typeof AUDIO === 'undefined' ? [] : Object.keys(AUDIO).fil
 function sfxSync() {
   const a = actx; if (!a) return;
   const on = view === 'room' && hillWanted();
-  if (!SFX.bus) { SFX.bus = a.createGain(); SFX.bus.gain.value = 0; SFX.bus.connect(a.destination); }
+  if (!SFX.bus) { SFX.bus = a.createGain(); SFX.bus.gain.value = 0; SFX.bus.connect(gameFx(a)); }
   const g = on && !muted ? 1 : 0;
   if (g !== SFX.target) { const t = a.currentTime, G = SFX.bus.gain; G.cancelScheduledValues(t); G.setValueAtTime(G.value, t); G.linearRampToValueAtTime(g, t + (g ? .3 : .25)); SFX.target = g; }
   if (on) {
@@ -4840,7 +4906,7 @@ function hillCineStart() {
   const C = HS.cine;
   if (reduce || !HS.cam) { Object.assign(C, { on: false, phase: 'reduced', t: 0 }); return; }
   const P = railPose(HS.u);
-  Object.assign(C, { on: true, phase: 'root', t: 0, start: performance.now() / 1000, u0: HS.u, base: new THREE.Vector3(P.x, P.y, P.z),
+  Object.assign(C, { on: true, phase: 'root', t: 0, start: gameNow(), u0: HS.u, base: new THREE.Vector3(P.x, P.y, P.z),
     yaw: HS.yaw, pitch: HS.pitch, vy: 0, vp: 0, fit: null, end: null, outT0: null, o0: null, skip: cineSeen() });
   HS.turn = null; HS.du = 0;
   cineChip.hidden = !C.skip;
@@ -6353,7 +6419,7 @@ function roomSkyOverlay(cam) {
   const S = ROOM_SKY, ov = S.overlay;
   if (!ov || !ov.children.some(o => o.visible)) return;
   const U = S.OU; U.tDepth.value = PIPE.scene.depthTexture; U.near.value = cam.near; U.far.value = cam.far;
-  U.uView.value.set(renderer.domElement.width, renderer.domElement.height); U.uTime.value = performance.now() / 1000;
+  U.uView.value.set(renderer.domElement.width, renderer.domElement.height); U.uTime.value = gameNow();
   S.group.position.copy(cam.position); ov.updateMatrixWorld(true);
   renderer.setRenderTarget(null); const ac = renderer.autoClear; renderer.autoClear = false;
   renderer.render(ov, cam);
@@ -8388,7 +8454,7 @@ function roomPanelOpen(focusEl) {
   panel.hidden = false; targetEl.hidden = true; fadeHint();
   (focusEl || panel.querySelector('.ask .btn:not([disabled])') || panel.querySelector('.x')).focus({ preventScroll: true });
 }
-function roomSeqStop() { ROOM_UI.seq.forEach(clearTimeout); ROOM_UI.seq = []; }
+function roomSeqStop() { ROOM_UI.seq.forEach(gameClearTimeout); ROOM_UI.seq = []; }
 function roomCard(id, opts = {}) {
   const C = ROOM_CARDS[id]; if (!C || !C.title) return;
   roomSeqStop();
@@ -8398,7 +8464,7 @@ function roomCard(id, opts = {}) {
   if (head) { if (C.kicker) panel.append(rEl('p', 'kicker', C.kicker)); const h = rEl('h3', null, C.title); h.id = 'panel-title'; panel.append(h); }
   const ps = lines.map(t => rEl('p', C.say || opts.lines ? 'say' : null, t));
   panel.append(...ps);
-  if (opts.lines && opts.seq > 0) ps.forEach((p, i) => { if (!i) return; p.classList.add('later'); ROOM_UI.seq.push(setTimeout(() => p.classList.add('in'), i * opts.seq)); });
+  if (opts.lines && opts.seq > 0) ps.forEach((p, i) => { if (!i) return; p.classList.add('later'); ROOM_UI.seq.push(gameTimeout(() => p.classList.add('in'), i * opts.seq)); });
   if (C.list && typeof ASSET_CREDITS !== 'undefined') panel.append(roomCreditsDOM(ASSET_CREDITS));
   if (C.ask && head && !opts.lines) panel.append(roomAskDOM(C.ask));
   if (C.form && head && !opts.lines) panel.append(roomNotesForm());
@@ -8512,13 +8578,13 @@ function roomPrompt(text, ms = 3500) {
 function roomPromptNext() {
   const P = ROOM_PROMPTS.cur = ROOM_PROMPTS.q.shift(); if (!P) return;
   const el = roomPromptEl(); el.textContent = P.text; el.classList.add('show'); ROOM_UI.prompt = P.text;
-  ROOM_PROMPTS.timer = setTimeout(() => {
+  ROOM_PROMPTS.timer = gameTimeout(() => {
     el.classList.remove('show'); ROOM_UI.prompt = null;
-    ROOM_PROMPTS.timer = setTimeout(() => { ROOM_PROMPTS.cur = null; P.res(); roomPromptNext(); }, 300);   // (the fade-out, then the next one)
+    ROOM_PROMPTS.timer = gameTimeout(() => { ROOM_PROMPTS.cur = null; P.res(); roomPromptNext(); }, 300);   // (the fade-out, then the next one)
   }, P.ms);
 }
 function roomPromptsClear() {
-  clearTimeout(ROOM_PROMPTS.timer);
+  gameClearTimeout(ROOM_PROMPTS.timer);
   const all = [ROOM_PROMPTS.cur].concat(ROOM_PROMPTS.q).filter(Boolean); ROOM_PROMPTS.q = []; ROOM_PROMPTS.cur = null; ROOM_UI.prompt = null;
   if (ROOM_UI.pel) ROOM_UI.pel.classList.remove('show');
   all.forEach(P => P.res());
@@ -8917,7 +8983,7 @@ const ROOM_SND = {
 };
 function roomSndSync() {
   const a = typeof actx !== 'undefined' && actx; if (!a) return;
-  if (!ROOM_SND.bus) { ROOM_SND.bus = a.createGain(); ROOM_SND.bus.gain.value = 0; ROOM_SND.bus.connect(a.destination); }
+  if (!ROOM_SND.bus) { ROOM_SND.bus = a.createGain(); ROOM_SND.bus.gain.value = 0; ROOM_SND.bus.connect(gameFx(a)); }
   const g = muted ? 0 : 1;
   if (g !== ROOM_SND.target) { const t = a.currentTime, B = ROOM_SND.bus.gain; B.cancelScheduledValues(t); B.setValueAtTime(B.value, t); B.linearRampToValueAtTime(g, t + (g ? .2 : .2)); ROOM_SND.target = g; }
   // (decoded once the visitor has made a gesture, like the music: the first footstep alone creates a suspended context)
@@ -9702,7 +9768,7 @@ function flowRun(g, A, steps, quick) {
     actRun(A, steps, () => { if (flowLive(g)) res(); });
   });
 }
-const flowWait = (g, s) => new Promise(res => setTimeout(() => { if (flowLive(g)) res(); }, s * 1000));
+const flowWait = (g, s) => new Promise(res => gameTimeout(() => { if (flowLive(g)) res(); }, s * 1000));
 function roomFlowErr(e) { ROOM_ACT.err = ((ROOM_ACT.err || '') + ' flow: ' + (e && e.stack || String(e))).slice(0, 800); console.error(e); }
 /* (R2 fix round 1) anything that throws while a flow, a view or an act is up (a step in actTick, the glide, a card's callback, the
    flow's own code): logged, then everything back at once as when leaving (roomFlowReset: the act cancelled and its things put back
@@ -9972,7 +10038,7 @@ const ROOM_ACTS = {
         { at: .5, dur: .22, pose: 'hold' },
         { at: .66, dur: .8, obj: { scr: [0, -.16, .32], pscr: [.02, .1, .32], rot: [40, 0, -6] } },
         { at: .7, dur: 1.1, cam: { look: { cam: [0, .22, -1] }, fov: 3 } },
-        { at: 1.25, dur: .85, obj: { cam: [.03, .02, -.3], rot: [118, 0, -8] }, do: () => { roomCard('bottle', lines); shown = performance.now(); } },
+        { at: 1.25, dur: .85, obj: { cam: [.03, .02, -.3], rot: [118, 0, -8] }, do: () => { roomCard('bottle', lines); shown = gameNow() * 1000; } },
         { at: 1.95, dur: .1, sound: 'bottle_sip' },
         { at: 2.9, dur: .75, obj: { scr: [0, -.16, .32], pscr: [.02, .1, .32], rot: [20, 0, -6] } },
         { at: 2.9, dur: 1.0, cam: 'free' },
@@ -9993,7 +10059,7 @@ const ROOM_ACTS = {
         { at: 3.33, dur: .65, hand: 'rest', pose: 'relaxed', roll: HAND.cfg.roll, wrist: 0, ease: 'in' },
       ]);
       // (the two lines get time to be read: the card stays at least 4.5 s, then closes)
-      const left = 4.5 - (performance.now() - shown) / 1000; if (left > 0) await F.wait(left);
+      const left = 4.5 - (gameNow() * 1000 - shown) / 1000; if (left > 0) await F.wait(left);
       F.busy(false); roomUiHide();
     },
   },
@@ -10050,7 +10116,7 @@ const ROOM_ACTS = {
     reset(A) { A.cat.flick(0); A.cat.w = 0; },
     tick(A, dt) {
       const C = A.cat, k = !A.hold && A.t < A.end - 1 ? Math.min(1, C.w + dt / .8) : Math.max(0, C.w - dt / .8); C.w = k;
-      const g = C.e.reg.breathe[0]; if (g) { const sy = g.userData.sy || 1, t = performance.now() / 1000; g.scale.y = sy * (1 + (1 - k) * Math.sin(t * 1.7) * .035 + k * Math.sin(t * 1.05) * .06); }
+      const g = C.e.reg.breathe[0]; if (g) { const sy = g.userData.sy || 1, t = gameNow(); g.scale.y = sy * (1 + (1 - k) * Math.sin(t * 1.7) * .035 + k * Math.sin(t * 1.05) * .06); }
     },
     end(A) { A.cat.flick(0); },
     async flow(F) {
@@ -10729,6 +10795,83 @@ ROOM_HOOKS.interact = function () {
   try { roomDomeBuild(); } catch (e) { ROOM_ACT.err = (ROOM_ACT.err || '') + 'roomDomeBuild: ' + e.message + ' '; }
 };
 HILL_HOOKS.reset.push(roomDomeReset);
+/* ---------- the turn-your-phone prompt (2026-12-07) ----------
+   On a touch screen held upright (pointer: coarse, the device portrait: rotatePortrait), in the 3D scene (the hill and the room, view
+   'room'; the portfolio view reads either way), a card covers the page and the game is paused (gamePause('portrait'), pause.js).
+   Turning the phone sideways takes it away and resumes. "View anyway" takes it away for the rest of the visit (sessionStorage, Vi
+   2026-12-14). ?rotate=0 turns the prompt off (the tests' upright touch pages use it). The colours are the cards' own (--surface,
+   --fg, --muted, --accent), so both themes follow. */
+const ROTATE = { off: false, skip: false, on: false, el: null, inert: [] }, ROTATE_KEY = 'vi-room-rotate-skip';
+const ROTATE_CSS = `
+.rotate{position:fixed;inset:0;z-index:2147483000;display:grid;place-content:center;justify-items:center;gap:10px;padding:24px;text-align:center;touch-action:none;
+  background:color-mix(in srgb,var(--surface) 88%,transparent);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);color:var(--fg);user-select:none;-webkit-user-select:none}
+.rotate[hidden]{display:none}
+.rotate-icon{display:block;color:var(--fg);margin-bottom:6px}
+.rotate-arrow{stroke:var(--accent);animation:rotate-arrow 2.4s ease-in-out infinite}
+.rotate-phone{transform-box:view-box;transform-origin:48px 45px;animation:rotate-tip 2.4s ease-in-out infinite}
+.rotate-t{margin:0;font:italic 500 24px/1.15 var(--f-hand);font-weight:700;letter-spacing:-.02em;text-wrap:balance}   /* (the scene UI's face: Lora italic, as #room's cards; the heading 700, the body 500) */
+.rotate-s{margin:0;font:italic 500 16px/1.4 var(--f-hand);color:var(--muted);text-wrap:balance}
+.rotate-go{margin-top:14px;min-height:44px;padding:0 20px;border-radius:12px;border:1px solid color-mix(in srgb,var(--fg) 24%,transparent);background:transparent;color:var(--fg);font:italic 500 15px/1 var(--f-hand);font-weight:600;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.rotate-go:active{background:color-mix(in srgb,var(--fg) 8%,transparent)}
+.rotate-go:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.rotate:focus{outline:none}
+@keyframes rotate-tip{0%,20%{transform:rotate(0)}50%,80%{transform:rotate(90deg)}100%{transform:rotate(0)}}
+@keyframes rotate-arrow{0%,15%{opacity:0}50%,80%{opacity:1}100%{opacity:0}}
+@media (prefers-reduced-motion: reduce){.rotate-phone{animation:none;transform:rotate(90deg)}.rotate-arrow{animation:none;opacity:1}}`;
+// (the arrow is on a circle of radius 42 round the phone's pivot: clear of its corners, 33 out, as it tips)
+const ROTATE_HTML = `<svg class="rotate-icon" viewBox="0 0 104 96" width="121" height="112" aria-hidden="true">
+    <g class="rotate-phone"><rect x="33" y="18" width="30" height="54" rx="6" fill="none" stroke="currentColor" stroke-width="4"/><circle cx="48" cy="63" r="2.6" fill="currentColor"/></g>
+    <g class="rotate-arrow" fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M70.3 9.4A42 42 0 0 1 89.8 40.6"/><path d="M84.7 35.7L89.8 40.6L93.7 34.8"/></g>
+  </svg>
+  <p id="rotate-t" class="rotate-t">Turn your phone sideways</p>
+  <p class="rotate-s">This room is best experienced in landscape mode.</p>
+  <button class="rotate-go" type="button">View anyway</button>`;
+// held upright = the DEVICE is portrait, not the window (an iPad in Split View, held sideways, has a tall narrow window)
+function rotatePortrait() {
+  const so = window.screen && screen.orientation;
+  if (so && typeof so.type === 'string') return so.type.startsWith('portrait');
+  if (typeof window.orientation === 'number') return Math.abs(window.orientation) !== 90;
+  return innerHeight > innerWidth;
+}
+function rotateWord() { ROTATE.el.querySelector('.rotate-t').textContent = 'Turn your ' + (Math.min(innerWidth, innerHeight) > 500 ? 'tablet' : 'phone') + ' sideways'; }
+function rotateSync() {
+  if (!ROTATE.el) return;
+  const want = !ROTATE.off && !ROTATE.skip && coarse && view === 'room' && rotatePortrait();
+  if (want === ROTATE.on) { if (want) rotateWord(); return; }
+  ROTATE.on = want; ROTATE.el.hidden = !want;
+  if (want) {
+    rotateWord();
+    ROTATE.inert = [...document.body.children].filter(c => c !== ROTATE.el && c.id !== 'site-cover' && !c.inert); ROTATE.inert.forEach(c => c.inert = true);
+    const a = document.activeElement; if (a && a !== document.body && a.blur) a.blur();   // (the keyboard drops, nothing behind keeps focus)
+    ROTATE.el.focus({ preventScroll: true });
+    gamePause('portrait');
+  } else {
+    if (ROTATE.el.contains(document.activeElement)) document.activeElement.blur();
+    ROTATE.inert.forEach(c => c.inert = false); ROTATE.inert = []; gameResume('portrait');
+  }
+}
+// "View anyway": the scene upright, and no prompt again this visit (the same tab: reloads, and the homepage's way back in)
+function rotateSkip() {
+  ROTATE.skip = true; try { sessionStorage.setItem(ROTATE_KEY, '1'); } catch (e) {}
+  rotateSync();
+}
+function rotateInit() {
+  ROTATE.off = new URLSearchParams(location.search).get('rotate') === '0';
+  try { ROTATE.skip = sessionStorage.getItem(ROTATE_KEY) === '1'; } catch (e) {}
+  const st = document.createElement('style'); st.textContent = ROTATE_CSS; document.head.append(st);
+  const el = document.createElement('div'); el.id = 'rotate'; el.className = 'rotate'; el.hidden = true; el.tabIndex = -1;
+  el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-labelledby', 'rotate-t');
+  el.innerHTML = ROTATE_HTML; document.body.append(el); ROTATE.el = el;   // (after #site-cover, which stays above it)
+  el.querySelector('.rotate-go').addEventListener('click', e => { e.stopPropagation(); rotateSkip(); });
+  addEventListener('resize', rotateSync); addEventListener('orientationchange', rotateSync);
+  if (window.screen && screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', rotateSync);
+  // nothing behind the prompt can be used: capture-phase, ahead of the page's own listeners registered later. On the button the
+  // events stop here too, but keep their default, so the browser's own click (a tap, Enter, Space) reaches it
+  const block = e => { if (!ROTATE.on) return; e.stopPropagation(); e.stopImmediatePropagation();
+    if (e.cancelable && !(e.target && e.target.closest && e.target.closest('.rotate-go'))) e.preventDefault(); };
+  for (const t of ['keydown', 'pointerdown', 'pointermove', 'pointerup', 'touchstart', 'touchmove', 'touchend', 'wheel']) addEventListener(t, block, { capture: true, passive: false });
+  rotateSync();
+}
 </script>
 <script>
 /* ---------- looking at and touching things ---------- */
@@ -10752,7 +10895,7 @@ function updateTargets(time) {
   const t = hover || cross, near = t && t.dist <= ROOM.reach;
   glCanvas.classList.toggle('can-touch', !!(hover && hover.dist <= ROOM.reach));
   reticle.classList.toggle('on', !!(cross && cross.dist <= ROOM.reach));
-  useBtn.hidden = !(coarse && cross && cross.dist <= ROOM.reach && panel.hidden && !ROOM_UI.actions && !ROOM_INSPECT.cur);
+  useBtn.hidden = true;
   if (lit && lit !== t?.entry) { glow(lit, 0); lit = null; }
   if (!t || !panel.hidden || ROOM_UI.actions || ROOM_INSPECT.cur || (!hover && t.dist > 4.5)) { targetEl.hidden = true; return; }
   lit = t.entry; glow(lit, near ? .16 + .07 * Math.sin(time * 5) : .05);
@@ -10908,10 +11051,11 @@ function adapt(dt) {
   if (perf.sum / 90 > 1 / 36) { PIPE.scale = .7; resize3D(); }
 }
 function frame(t) {
-  const dt = Math.min(.05, (t - (lastT || t)) / 1000), s = t / 1000; lastT = t;
+  const paused = gamePaused(), dt = paused ? 0 : Math.min(.05, (t - (lastT || t)) / 1000), s = paused ? gameNow() : t / 1000 - GAME_CLOCK.total; lastT = t;
   if (MODE === 'hill') { hillStep(dt, s); hillUpdate(s); renderPipeline(HS.scene, HS.cam); renderOverlay(HS.scene, HS.cam); }
   else { step(dt); updateTargets(s); animate(s); HAND.update(dt); ROOM_HOOKS.update(dt, s); renderPipeline(scene, camera); }
   adapt(dt); siteCoverOut();
+  if (paused) { GAME_CLOCK.held = true; return; }
   raf = requestAnimationFrame(frame);
 }
 async function enterScene(mode) {
@@ -10939,7 +11083,7 @@ async function enterInside() {
   lastT = 0; cancelAnimationFrame(raf); raf = requestAnimationFrame(frame);
 }
 function leaveRoom() {
-  cancelAnimationFrame(raf);
+  cancelAnimationFrame(raf); GAME_CLOCK.held = false;
   roomFlowReset();
   for (const k in keys) keys[k] = false; joy.x = joy.y = 0; walkpad.fwd = walkpad.back = false;
   closePanel(); glow(lit, 0); lit = null; targetEl.hidden = true; useBtn.hidden = true;
@@ -10948,6 +11092,7 @@ function leaveRoom() {
 }
 
 /* ---------- boot ---------- */
+rotateInit();
 syncTheme(); syncSound();
 const SITE = { home: '../', back: '../#p-about' };
 function siteCoverOut() { const c = document.getElementById('site-cover'); if (!c || c.dataset.out) return; c.dataset.out = 1;
